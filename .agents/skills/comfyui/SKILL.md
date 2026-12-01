@@ -34,6 +34,38 @@ Use this skill before calling `comfyui_image`, `comfyui_video`, or `comfyui_musi
 - For 8GB-12GB GPUs, prefer lower-footprint workflows such as Wan 2.1 1.3B, LTXV FP8 or quantized workflows, or Wan 2.2 GGUF/quantized community workflows. The bundled Wan 2.2 14B FP8 video workflows are a 16GB-class path, not a provider-wide floor.
 - Do not promise that arbitrary custom workflows will fit a machine. The workflow, quantization, resolution, frame count, and offload settings determine the real resource envelope.
 
+## User Workflow Templates (`workflow_template`)
+
+For workflows a user runs repeatedly, prefer a **template** over raw
+`workflow_json`: the tool fills the graph per call, records provenance, and the
+selectors route to it.
+
+- Templates live in `comfyui_workflows/` at the repo root (gitignored, user-local;
+  `COMFYUI_WORKFLOWS_DIR` overrides): API-format graphs plus `manifest.json`.
+  The manifest format is documented in `tools/_comfyui/templates.py`.
+- Discover them with `get_info()["workflow_templates"]` (name, purpose, slots,
+  `ready` / `missing_models`) and `default_workflow_template(s)`.
+- Call: `{"prompt": ..., "seed": ..., "workflow_template": "<name>",
+  "template_params": {"<slot>": value}, "output_path": ...}`. The template's
+  `prompt_slot` / `seed_slot` take `prompt` / `seed`; for `comfyui_video` its
+  `reference_image_slot` takes `reference_image_path`/`reference_image_url`.
+  `image` / `audio` slots take a local path and are uploaded to ComfyUI.
+- A template marked `"default": true` (per tool, and per `operation` for video)
+  is used when a call names no workflow, and makes the tool report AVAILABLE when
+  its models are installed. An explicit, different `model_family` (Partner Nodes)
+  still wins.
+- Slot values are validated (types, enums, unknown slots, missing files) before
+  anything is queued; errors name the slot.
+- Write prompts in the template model's own format (see the folder's README).
+
+## Per-call Overrides (`workflow_overrides`)
+
+`{node_id: {input: value}}` applied to a raw custom workflow or a template after
+slots are filled. Unknown node ids or input names are rejected rather than
+silently ignored. For a raw `workflow_json`/`workflow_path` on `comfyui_video`,
+`reference_image_node` names the LoadImage node that receives the uploaded
+reference image.
+
 ## Output Node Contract
 
 - Custom workflows must pass `output_node`.

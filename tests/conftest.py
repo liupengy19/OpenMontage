@@ -111,6 +111,20 @@ def _block_network():
         socket.create_connection = _real_create_connection
 
 
+@pytest.fixture(autouse=True)
+def _no_user_comfyui_templates(monkeypatch, tmp_path_factory):
+    """Keep a developer's local comfyui_workflows/ out of the test session.
+
+    The ComfyUI tools pick up user workflow templates (and a template marked
+    default changes what a plain call does), so tests point the lookup at an
+    empty directory. Tests that exercise templates set COMFYUI_WORKFLOWS_DIR
+    themselves.
+    """
+    monkeypatch.setenv(
+        "COMFYUI_WORKFLOWS_DIR", str(tmp_path_factory.mktemp("no_comfyui_templates"))
+    )
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",

@@ -38,6 +38,9 @@ corpus/
 # User music library (personal royalty-free tracks — not part of repo)
 music_library/
 
+# User ComfyUI workflow templates (graphs name the user's local model files)
+comfyui_workflows/
+
 # Environment & credentials
 .env
 .env.local

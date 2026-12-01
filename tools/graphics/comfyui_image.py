@@ -1,7 +1,9 @@
 """ComfyUI image generation via a local or remote ComfyUI server.
 
 Default workflow: FLUX 2 Dev (NVFP4) with Mistral text encoder.
-Supports custom workflows via the ``workflow_json`` input.
+Supports custom workflows via ``workflow_json``/``workflow_path``, user workflow
+templates via ``workflow_template`` (see ``tools/_comfyui/templates.py``), and
+per-call ``workflow_overrides`` for either.
 """
 
 from __future__ import annotations
@@ -30,6 +32,15 @@ from tools._comfyui.metadata import (
     missing_models_payload,
     model_stack,
     workflow_hash,
+)
+from tools._comfyui.templates import (
+    TemplateError,
+    apply_overrides,
+    default_template,
+    resolve_template,
+    template_ready,
+    template_spec,
+    template_summaries,
 )
 
 _WORKFLOWS = Path(__file__).resolve().parent.parent / "_comfyui" / "workflows"
@@ -70,6 +81,8 @@ class ComfyUIImage(BaseTool):
         "custom_size": True,
         "custom_workflow": True,
         "custom_output_node": True,
+        "workflow_templates": True,
+        "workflow_overrides": True,
         "offline": True,
     }
     best_for = [
@@ -123,6 +136,30 @@ class ComfyUIImage(BaseTool):
                 ),
                 "items": {"type": "object"},
             },
+            "workflow_template": {
+                "type": "string",
+                "description": (
+                    "Name of a user workflow template (comfyui_workflows/manifest.json, "
+                    "listed in get_info()['workflow_templates']). The tool fills its prompt "
+                    "and seed slots from `prompt`/`seed` and the rest from template_params. "
+                    "A template marked default is used when no workflow is named."
+                ),
+            },
+            "template_params": {
+                "type": "object",
+                "description": (
+                    "Values for the template's other slots, e.g. "
+                    "{\"aspect_ratio\": \"16:9 (Widescreen)\"}. Image slots take a local path "
+                    "and are uploaded to ComfyUI."
+                ),
+            },
+            "workflow_overrides": {
+                "type": "object",
+                "description": (
+                    "{node_id: {input: value}} applied to a custom workflow or template "
+                    "after slots are filled. Unknown nodes/inputs are rejected."
+                ),
+            },
         },
     }
 
@@ -141,9 +178,12 @@ class ComfyUIImage(BaseTool):
         if not self._client.is_available():
             return ToolStatus.UNAVAILABLE
         _, missing = self._client.check_models(_REQUIRED_MODELS)
-        if missing:
-            return ToolStatus.DEGRADED
-        return ToolStatus.AVAILABLE
+        if not missing:
+            return ToolStatus.AVAILABLE
+        # A ready user default template makes a plain call work too.
+        if template_ready(default_template(self.name), self.name, self._client.check_models):
+            return ToolStatus.AVAILABLE
+        return ToolStatus.DEGRADED
 
     def estimate_cost(self, inputs: dict[str, Any]) -> float:
         return 0.0
@@ -155,10 +195,44 @@ class ComfyUIImage(BaseTool):
         info = super().get_info()
         info["setup_offer"] = self.setup_offer
         info["bundled_model_stack"] = BUNDLED_MODEL_STACKS["flux2-txt2img"]
+        reachable = self._client.is_available()
+        info["workflow_templates"] = template_summaries(
+            self.name, self._client.check_models if reachable else None
+        )
+        info["default_workflow_template"] = default_template(self.name)
         return info
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
-        custom_workflow = bool(inputs.get("workflow_json") or inputs.get("workflow_path"))
+        caller_inputs = inputs
+        raw_custom = bool(inputs.get("workflow_json") or inputs.get("workflow_path"))
+        template_name = inputs.get("workflow_template")
+        if template_name and raw_custom:
+            return ToolResult(
+                success=False,
+                error="Pass either workflow_template or workflow_json/workflow_path, not both.",
+            )
+        if not template_name and not raw_custom:
+            template_name = default_template(self.name)
+        if template_name:
+            try:
+                spec = template_spec(template_name, self.name)
+            except TemplateError as exc:
+                return ToolResult(success=False, error=str(exc))
+            inputs = {
+                **spec.get("tool_params", {}),
+                "output_node": str(spec["output_node"]),
+                **inputs,
+                "workflow_template": template_name,
+            }
+        custom_workflow = raw_custom or bool(template_name)
+        if inputs.get("workflow_overrides") and not custom_workflow:
+            return ToolResult(
+                success=False,
+                error=(
+                    "workflow_overrides applies to a custom workflow or workflow_template; "
+                    "the bundled workflow is patched from the regular inputs."
+                ),
+            )
         if custom_workflow and not inputs.get("output_node"):
             return ToolResult(
                 success=False,
@@ -199,8 +273,21 @@ class ComfyUIImage(BaseTool):
         guidance = inputs.get("guidance", 3.5)
         output_path = Path(inputs.get("output_path", f"comfyui_image_{seed}.png"))
 
+        resolved = None
         try:
-            if custom_workflow:
+            if template_name:
+                resolved = resolve_template(
+                    template_name,
+                    self.name,
+                    prompt=inputs["prompt"],
+                    seed=seed,
+                    template_params=inputs.get("template_params"),
+                    upload_image=self._client.upload_image,
+                    upload_stem=f"om_{output_path.stem}",
+                )
+                workflow = resolved.workflow
+                output_node = str(inputs["output_node"])
+            elif custom_workflow:
                 workflow = self._load_custom_workflow(inputs)
                 output_node = str(inputs["output_node"])
             else:
@@ -215,19 +302,40 @@ class ComfyUIImage(BaseTool):
                 })
                 output_node = "13"
 
+            if custom_workflow:
+                workflow = apply_overrides(workflow, inputs.get("workflow_overrides"))
             provenance = self._workflow_provenance(
                 inputs, custom_workflow, output_node, workflow
             )
+            if resolved is not None:
+                provenance.update(
+                    source="workflow_template",
+                    workflow_path=resolved.file,
+                    workflow_template=resolved.provenance(),
+                )
+                if not caller_inputs.get("workflow_model_stack") and inputs.get(
+                    "workflow_model_stack"
+                ):
+                    provenance["model_stack_source"] = "template_manifest"
+            if inputs.get("workflow_overrides"):
+                provenance["workflow_overrides"] = inputs["workflow_overrides"]
             paths = self._client.generate(
                 workflow, output_node=output_node, dest=output_path, timeout=600,
             )
 
+        except TemplateError as exc:
+            return ToolResult(success=False, error=str(exc))
         except ComfyUIError as exc:
             return ToolResult(success=False, error=str(exc))
         except Exception as exc:
             return ToolResult(success=False, error=f"ComfyUI image generation failed: {exc}")
 
         model_name = self._model_name(inputs, custom_workflow)
+        if custom_workflow:
+            # The graph decides size and sampling; report what was produced,
+            # not this tool's bundled-workflow defaults.
+            width, height = self._image_size(paths[0]) or (None, None)
+            steps = guidance = None
         return ToolResult(
             success=True,
             data={
@@ -248,6 +356,16 @@ class ComfyUIImage(BaseTool):
             seed=seed,
             model=model_name,
         )
+
+    @staticmethod
+    def _image_size(path: Path) -> tuple[int, int] | None:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as img:
+                return img.size
+        except Exception:
+            return None
 
     @staticmethod
     def _load_custom_workflow(inputs: dict[str, Any]) -> dict:

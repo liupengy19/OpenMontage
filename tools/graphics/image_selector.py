@@ -221,6 +221,22 @@ class ImageSelector(BaseTool):
                 "items": {"type": "object"},
                 "description": "Optional provenance metadata for custom workflow dependencies.",
             },
+            "workflow_template": {
+                "type": "string",
+                "description": (
+                    "Name of a user ComfyUI workflow template (comfyui_workflows/manifest.json). "
+                    "Routes to a template-capable provider (comfyui_image); output_node comes "
+                    "from the template."
+                ),
+            },
+            "template_params": {
+                "type": "object",
+                "description": "Values for the workflow template's slots (see the provider's get_info).",
+            },
+            "workflow_overrides": {
+                "type": "object",
+                "description": "{node_id: {input: value}} applied to a custom workflow or template.",
+            },
             "output_path": {"type": "string"},
         },
     }
@@ -360,6 +376,9 @@ class ImageSelector(BaseTool):
                 "workflow_name",
                 "workflow_model",
                 "workflow_model_stack",
+                "workflow_template",
+                "template_params",
+                "workflow_overrides",
             ):
                 if passthrough_key in adapted and passthrough_key not in props:
                     stripped.append(f"{passthrough_key}={adapted.pop(passthrough_key)}")
@@ -526,21 +545,29 @@ class ImageSelector(BaseTool):
 
     @staticmethod
     def _has_custom_workflow(inputs: dict[str, Any]) -> bool:
-        return bool(inputs.get("workflow_json") or inputs.get("workflow_path"))
+        return bool(
+            inputs.get("workflow_json")
+            or inputs.get("workflow_path")
+            or inputs.get("workflow_template")
+        )
 
     def _custom_workflow_eligible(self, tool: BaseTool, inputs: dict[str, Any]) -> bool:
-        """Whether a tool can run the caller-supplied custom workflow.
+        """Whether a tool can run the caller-supplied custom workflow or template.
 
         Eligibility is based on server availability, not bundled-model readiness:
-        a provider qualifies when it advertises ``custom_workflow`` support, an
-        ``output_node`` is supplied, and its backend is reachable (status is not
-        UNAVAILABLE).
+        a provider qualifies when it advertises ``custom_workflow`` support (and
+        ``workflow_templates`` for a named template), an ``output_node`` is
+        supplied (a template carries its own), and its backend is reachable
+        (status is not UNAVAILABLE).
         """
         if not self._has_custom_workflow(inputs):
             return False
-        if not inputs.get("output_node"):
-            return False
         supports = getattr(tool, "supports", {})
+        if inputs.get("workflow_template"):
+            if not supports.get("workflow_templates"):
+                return False
+        elif not inputs.get("output_node"):
+            return False
         if not supports.get("custom_workflow"):
             return False
         return tool.get_status() != ToolStatus.UNAVAILABLE

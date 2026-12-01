@@ -241,6 +241,10 @@ music_library/
 
 If the folder has tracks, the proposal and asset stages should present them as options alongside generated music. See the proposal-director and asset-director skills for details.
 
+## ComfyUI Workflow Templates
+
+Users can keep their own ComfyUI workflows in `comfyui_workflows/` (gitignored): API-format graphs plus a `manifest.json` naming fillable slots. `comfyui_image`, `comfyui_video` and `comfyui_music` list them in `get_info()["workflow_templates"]` and run one with `workflow_template` + `template_params`; a template marked default is what a plain call uses. Present these at preflight and proposal like any other provider path, and read `.agents/skills/comfyui/SKILL.md` before calling one. If the folder has a README, it documents the prompt format each template's model expects.
+
 ## Available Pipelines
 
 | Pipeline | Best For | Stability |

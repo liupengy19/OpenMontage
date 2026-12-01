@@ -2,7 +2,9 @@
 
 Supports text-to-video and image-to-video using WAN 2.2 14B with
 4-step LightX2V LoRA acceleration.  Custom workflows are accepted
-via the ``workflow_json`` input.
+via ``workflow_json``/``workflow_path``, user workflow templates via
+``workflow_template`` (see ``tools/_comfyui/templates.py``), and per-call
+``workflow_overrides`` for either.
 """
 
 from __future__ import annotations
@@ -33,6 +35,16 @@ from tools._comfyui.metadata import (
     missing_models_payload,
     model_stack,
     workflow_hash,
+)
+from tools._comfyui.templates import (
+    TemplateError,
+    apply_overrides,
+    default_template,
+    resolve_template,
+    template_ready,
+    template_spec,
+    template_summaries,
+    templates_for,
 )
 from tools.video._shared import probe_output
 
@@ -117,6 +129,7 @@ class ComfyUIVideo(BaseTool):
     )
     agent_skills = [
         "comfyui",
+        "h3-prompt-writing",
         "gemini-omni",
         "seedance-2-5",
         "minimax-h3",
@@ -130,6 +143,8 @@ class ComfyUIVideo(BaseTool):
         "reference_image": True,
         "custom_workflow": True,
         "custom_output_node": True,
+        "workflow_templates": True,
+        "workflow_overrides": True,
         "offline": True,
         "gemini_omni_flash_partner_node": True,
         "seedance_2_5_partner_node": True,
@@ -273,6 +288,38 @@ class ComfyUIVideo(BaseTool):
                     "timeout). Skips resubmission and just resumes waiting/downloading."
                 ),
             },
+            "workflow_template": {
+                "type": "string",
+                "description": (
+                    "Name of a user workflow template (comfyui_workflows/manifest.json, "
+                    "listed in get_info()['workflow_templates']). The tool fills its prompt, "
+                    "seed and reference-image slots from `prompt`, `seed` and "
+                    "reference_image_path/url, and the rest from template_params. A template "
+                    "marked default for the operation is used when no workflow is named."
+                ),
+            },
+            "template_params": {
+                "type": "object",
+                "description": (
+                    "Values for the template's other slots, e.g. "
+                    "{\"duration_seconds\": 8, \"aspect_ratio\": \"16:9 (Widescreen)\"}. "
+                    "Image slots take a local path and are uploaded to ComfyUI."
+                ),
+            },
+            "workflow_overrides": {
+                "type": "object",
+                "description": (
+                    "{node_id: {input: value}} applied to a custom workflow or template "
+                    "after slots are filled. Unknown nodes/inputs are rejected."
+                ),
+            },
+            "reference_image_node": {
+                "type": "string",
+                "description": (
+                    "For a raw workflow_json/workflow_path: the LoadImage node that receives "
+                    "reference_image_path/url (uploaded to ComfyUI first)."
+                ),
+            },
         },
     }
 
@@ -337,10 +384,17 @@ class ComfyUIVideo(BaseTool):
 
         _, missing_t2v = self._client.check_models(_REQUIRED_MODELS_T2V)
         _, missing_i2v = self._client.check_models(_REQUIRED_MODELS_I2V)
-        return {
-            "text_to_video": "available" if not missing_t2v else "degraded",
-            "image_to_video": "available" if not missing_i2v else "degraded",
-        }
+        statuses = {}
+        for operation, missing in (
+            ("text_to_video", missing_t2v),
+            ("image_to_video", missing_i2v),
+        ):
+            # A ready user default template for the operation serves it too.
+            ready = not missing or template_ready(
+                default_template(self.name, operation), self.name, self._client.check_models
+            )
+            statuses[operation] = "available" if ready else "degraded"
+        return statuses
 
     def is_operation_available(self, operation: str) -> bool:
         if operation not in {"text_to_video", "image_to_video"}:
@@ -355,6 +409,14 @@ class ComfyUIVideo(BaseTool):
         info["bundled_model_stacks"] = {
             "text_to_video": BUNDLED_MODEL_STACKS["wan22-t2v-4step"],
             "image_to_video": BUNDLED_MODEL_STACKS["wan22-i2v-4step"],
+        }
+        reachable = self._client.is_available()
+        info["workflow_templates"] = template_summaries(
+            self.name, self._client.check_models if reachable else None
+        )
+        info["default_workflow_templates"] = {
+            operation: default_template(self.name, operation)
+            for operation in ("text_to_video", "image_to_video")
         }
         info["resource_profile_note"] = (
             "The top-level resource_profile is a ComfyUI provider floor, not a "
@@ -411,9 +473,48 @@ class ComfyUIVideo(BaseTool):
         return 240.0  # ~4 min
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
-        custom_workflow = bool(
-            inputs.get("workflow_json") or inputs.get("workflow_path")
-        )
+        caller_inputs = inputs
+        raw_custom = bool(inputs.get("workflow_json") or inputs.get("workflow_path"))
+        template_name = inputs.get("workflow_template")
+        if template_name and raw_custom:
+            return ToolResult(
+                success=False,
+                error="Pass either workflow_template or workflow_json/workflow_path, not both.",
+            )
+        if not template_name and not raw_custom:
+            candidate = default_template(self.name, inputs.get("operation", "text_to_video"))
+            if candidate:
+                family = (
+                    templates_for(self.name).get(candidate, {})
+                    .get("tool_params", {})
+                    .get("model_family")
+                )
+                # An explicit, different model_family (e.g. a Partner Node) wins over the default.
+                if "model_family" not in inputs or inputs["model_family"] == family:
+                    template_name = candidate
+        if template_name:
+            try:
+                spec = template_spec(template_name, self.name)
+            except TemplateError as exc:
+                return ToolResult(success=False, error=str(exc))
+            defaults = dict(spec.get("tool_params", {}))
+            if spec.get("operation"):
+                defaults.setdefault("operation", spec["operation"])
+            inputs = {
+                **defaults,
+                "output_node": str(spec["output_node"]),
+                **inputs,
+                "workflow_template": template_name,
+            }
+        custom_workflow = raw_custom or bool(template_name)
+        if inputs.get("workflow_overrides") and not custom_workflow:
+            return ToolResult(
+                success=False,
+                error=(
+                    "workflow_overrides applies to a custom workflow or workflow_template; "
+                    "bundled workflows are patched from the regular inputs."
+                ),
+            )
         model_family = str(inputs.get("model_family", "wan2.2"))
         partner_nodes = {
             "gemini_omni_flash": "GeminiVideoOmni",
@@ -501,10 +602,44 @@ class ComfyUIVideo(BaseTool):
             inputs.get("output_path", f"comfyui_video_{operation}_{seed}.mp4")
         )
 
+        resolved = None
         try:
-            if custom_workflow:
+            if template_name:
+                ref_slot = spec.get("reference_image_slot")
+                ref_path = None
+                if ref_slot and ref_slot not in (inputs.get("template_params") or {}):
+                    ref_path = self._resolve_reference_image(inputs, output_path)
+                    if ref_path is None and spec["slots"].get(ref_slot, {}).get("required"):
+                        raise TemplateError(
+                            f"Workflow template {template_name!r} needs a start image: pass "
+                            f"reference_image_path or reference_image_url (fills slot {ref_slot!r})."
+                        )
+                resolved = resolve_template(
+                    template_name,
+                    self.name,
+                    prompt=inputs["prompt"],
+                    seed=seed,
+                    template_params=inputs.get("template_params"),
+                    reference_image_path=ref_path,
+                    upload_image=self._client.upload_image,
+                    upload_stem=f"om_{output_path.stem}",
+                )
+                workflow = resolved.workflow
+                output_node = str(inputs["output_node"])
+            elif custom_workflow:
                 workflow = self._load_custom_workflow(inputs)
                 output_node = str(inputs["output_node"])
+                ref_node = inputs.get("reference_image_node")
+                if ref_node:
+                    ref_path = self._resolve_reference_image(inputs, output_path)
+                    if ref_path is None:
+                        raise ComfyUIError(
+                            "reference_image_node needs reference_image_path or reference_image_url"
+                        )
+                    server_name = self._client.upload_image(
+                        Path(ref_path), f"om_{output_path.stem}{Path(ref_path).suffix.lower() or '.png'}"
+                    )
+                    workflow = apply_overrides(workflow, {str(ref_node): {"image": server_name}})
             elif model_family in partner_nodes:
                 node_class = partner_nodes[model_family]
                 if not self._client.has_node(node_class):
@@ -520,9 +655,23 @@ class ComfyUIVideo(BaseTool):
             else:
                 workflow, output_node = self._build_t2v(inputs, seed, output_path)
 
+            if custom_workflow:
+                workflow = apply_overrides(workflow, inputs.get("workflow_overrides"))
             provenance = self._workflow_provenance(
                 inputs, custom_workflow, output_node, operation, workflow, model_family
             )
+            if resolved is not None:
+                provenance.update(
+                    source="workflow_template",
+                    workflow_path=resolved.file,
+                    workflow_template=resolved.provenance(),
+                )
+                if not caller_inputs.get("workflow_model_stack") and inputs.get(
+                    "workflow_model_stack"
+                ):
+                    provenance["model_stack_source"] = "template_manifest"
+            if inputs.get("workflow_overrides"):
+                provenance["workflow_overrides"] = inputs["workflow_overrides"]
             paths = self._client.generate(
                 workflow,
                 output_node=output_node,
@@ -533,6 +682,8 @@ class ComfyUIVideo(BaseTool):
                 on_progress=self._log_progress,
             )
 
+        except TemplateError as exc:
+            return ToolResult(success=False, error=str(exc))
         except ComfyUIError as exc:
             data = {"prompt_id": exc.prompt_id} if exc.prompt_id else {}
             if exc.prompt_id:
@@ -653,18 +804,7 @@ class ComfyUIVideo(BaseTool):
         height = inputs.get("height", 640)
         num_frames = inputs.get("num_frames", 81)
 
-        # Resolve reference image
-        ref_path = inputs.get("reference_image_path")
-        ref_url = inputs.get("reference_image_url")
-
-        if ref_url and not ref_path:
-            # Download to a temp location
-            resp = requests.get(ref_url, timeout=60)
-            resp.raise_for_status()
-            ref_path = str(output_path.with_suffix(".ref.png"))
-            Path(ref_path).parent.mkdir(parents=True, exist_ok=True)
-            Path(ref_path).write_bytes(resp.content)
-
+        ref_path = self._resolve_reference_image(inputs, output_path)
         if not ref_path:
             raise ComfyUIError(
                 "image_to_video requires reference_image_path or reference_image_url"
@@ -686,6 +826,19 @@ class ComfyUIVideo(BaseTool):
             },
         )
         return workflow, _I2V_OUTPUT_NODE
+
+    @staticmethod
+    def _resolve_reference_image(inputs: dict[str, Any], output_path: Path) -> str | None:
+        """Local path of the reference image, downloading reference_image_url if needed."""
+        ref_path = inputs.get("reference_image_path")
+        ref_url = inputs.get("reference_image_url")
+        if ref_url and not ref_path:
+            resp = requests.get(ref_url, timeout=60)
+            resp.raise_for_status()
+            ref_path = str(output_path.with_suffix(".ref.png"))
+            Path(ref_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(ref_path).write_bytes(resp.content)
+        return ref_path or None
 
     @staticmethod
     def _probe_media(path: Path) -> dict[str, Any]:

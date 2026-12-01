@@ -37,6 +37,15 @@ from tools._comfyui.metadata import (
     model_stack,
     workflow_hash,
 )
+from tools._comfyui.templates import (
+    TemplateError,
+    apply_overrides,
+    default_template,
+    resolve_template,
+    template_ready,
+    template_spec,
+    template_summaries,
+)
 
 _WORKFLOWS = Path(__file__).resolve().parent.parent / "_comfyui" / "workflows"
 
@@ -74,6 +83,8 @@ class ComfyUIMusic(BaseTool):
         "lyrics": True,
         "custom_workflow": True,
         "custom_output_node": True,
+        "workflow_templates": True,
+        "workflow_overrides": True,
         "offline": True,
     }
     best_for = [
@@ -150,6 +161,26 @@ class ComfyUIMusic(BaseTool):
                 "type": "string",
                 "description": "A prompt_id from a previous timed-out call. Skips resubmission and resumes waiting/downloading.",
             },
+            "workflow_template": {
+                "type": "string",
+                "description": (
+                    "Name of a user workflow template (comfyui_workflows/manifest.json). "
+                    "The tool fills its prompt and seed slots from `prompt`/`seed` and the "
+                    "rest from template_params. A template marked default is used when no "
+                    "workflow is named."
+                ),
+            },
+            "template_params": {
+                "type": "object",
+                "description": "Values for the template's other slots.",
+            },
+            "workflow_overrides": {
+                "type": "object",
+                "description": (
+                    "{node_id: {input: value}} applied to a custom workflow or template "
+                    "after slots are filled. Unknown nodes/inputs are rejected."
+                ),
+            },
         },
     }
 
@@ -169,9 +200,11 @@ class ComfyUIMusic(BaseTool):
         if not self._client.is_available():
             return ToolStatus.UNAVAILABLE
         _, missing = self._client.check_models(_REQUIRED_MODELS)
-        if missing:
-            return ToolStatus.DEGRADED
-        return ToolStatus.AVAILABLE
+        if not missing:
+            return ToolStatus.AVAILABLE
+        if template_ready(default_template(self.name), self.name, self._client.check_models):
+            return ToolStatus.AVAILABLE
+        return ToolStatus.DEGRADED
 
     def estimate_cost(self, inputs: dict[str, Any]) -> float:
         return 0.0
@@ -183,6 +216,11 @@ class ComfyUIMusic(BaseTool):
         info = super().get_info()
         info["setup_offer"] = self.setup_offer
         info["bundled_model_stack"] = BUNDLED_MODEL_STACKS["ace-step-1-t2a"]
+        reachable = self._client.is_available()
+        info["workflow_templates"] = template_summaries(
+            self.name, self._client.check_models if reachable else None
+        )
+        info["default_workflow_template"] = default_template(self.name)
         return info
 
     def _log_progress(self, data: dict) -> None:
@@ -196,7 +234,36 @@ class ComfyUIMusic(BaseTool):
             print(f"[comfyui_music] step {value}/{max_value}")
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
-        custom_workflow = bool(inputs.get("workflow_json") or inputs.get("workflow_path"))
+        caller_inputs = inputs
+        raw_custom = bool(inputs.get("workflow_json") or inputs.get("workflow_path"))
+        template_name = inputs.get("workflow_template")
+        if template_name and raw_custom:
+            return ToolResult(
+                success=False,
+                error="Pass either workflow_template or workflow_json/workflow_path, not both.",
+            )
+        if not template_name and not raw_custom:
+            template_name = default_template(self.name)
+        if template_name:
+            try:
+                spec = template_spec(template_name, self.name)
+            except TemplateError as exc:
+                return ToolResult(success=False, error=str(exc))
+            inputs = {
+                **spec.get("tool_params", {}),
+                "output_node": str(spec["output_node"]),
+                **inputs,
+                "workflow_template": template_name,
+            }
+        custom_workflow = raw_custom or bool(template_name)
+        if inputs.get("workflow_overrides") and not custom_workflow:
+            return ToolResult(
+                success=False,
+                error=(
+                    "workflow_overrides applies to a custom workflow or workflow_template; "
+                    "the bundled workflow is patched from the regular inputs."
+                ),
+            )
         if custom_workflow and not inputs.get("output_node"):
             return ToolResult(
                 success=False,
@@ -232,8 +299,21 @@ class ComfyUIMusic(BaseTool):
             seed = ComfyUIClient.random_seed()
         output_path = Path(inputs.get("output_path", f"comfyui_music_{seed}.mp3"))
 
+        resolved = None
         try:
-            if custom_workflow:
+            if template_name:
+                resolved = resolve_template(
+                    template_name,
+                    self.name,
+                    prompt=inputs["prompt"],
+                    seed=seed,
+                    template_params=inputs.get("template_params"),
+                    upload_image=self._client.upload_image,
+                    upload_stem=f"om_{output_path.stem}",
+                )
+                workflow = resolved.workflow
+                output_node = str(inputs["output_node"])
+            elif custom_workflow:
                 workflow = self._load_custom_workflow(inputs)
                 output_node = str(inputs["output_node"])
             else:
@@ -254,7 +334,21 @@ class ComfyUIMusic(BaseTool):
                 })
                 output_node = "10"
 
+            if custom_workflow:
+                workflow = apply_overrides(workflow, inputs.get("workflow_overrides"))
             provenance = self._workflow_provenance(inputs, custom_workflow, output_node, workflow)
+            if resolved is not None:
+                provenance.update(
+                    source="workflow_template",
+                    workflow_path=resolved.file,
+                    workflow_template=resolved.provenance(),
+                )
+                if not caller_inputs.get("workflow_model_stack") and inputs.get(
+                    "workflow_model_stack"
+                ):
+                    provenance["model_stack_source"] = "template_manifest"
+            if inputs.get("workflow_overrides"):
+                provenance["workflow_overrides"] = inputs["workflow_overrides"]
             paths = self._client.generate(
                 workflow,
                 output_node=output_node,
@@ -265,6 +359,8 @@ class ComfyUIMusic(BaseTool):
                 on_progress=self._log_progress,
             )
 
+        except TemplateError as exc:
+            return ToolResult(success=False, error=str(exc))
         except ComfyUIError as exc:
             data = {"prompt_id": exc.prompt_id} if exc.prompt_id else {}
             if exc.prompt_id:
